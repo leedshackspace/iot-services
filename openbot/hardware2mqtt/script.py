@@ -41,7 +41,7 @@ messageCloseSpace=[
 from contextlib import closing
 import paho.mqtt.client as mqtt
 import configparser # TODO Add config
-import math, sched, time, random, datetime
+import math, sched, time, random, datetime, json
 
 config = configparser.ConfigParser()
 
@@ -51,6 +51,10 @@ server = config["mqtt"].get("server", "127.0.0.1")
 port = int(config["mqtt"].get("port", "1883"))
 keep_alive = int(config["mqtt"].get("keep_alive", "60"))
 
+openbot_config = config["openbot"] if config.has_section("openbot") else {}
+max_request_hours = int(openbot_config.get("max_request_hours", "12"))
+REQUEST_TOPIC = "openbot/request/hours"
+
 client = mqtt.Client()
 
 lastDial = 0;
@@ -59,9 +63,8 @@ def ceil_dt(dt, delta):
     return dt + (datetime.datetime.min - dt) % delta
 
 
-def handleButton():
-    hours = math.floor((lastDial-64) / 128);
-    hours = max(hours, 0);
+def publishStatus(hours, source):
+    hours = max(int(hours), 0)
     open = (hours != 0)
     closing = time.mktime(ceil_dt((datetime.datetime.now() + datetime.timedelta(hours=hours)),
         datetime.timedelta(minutes=15)).timetuple())
@@ -71,12 +74,39 @@ def handleButton():
         msg = msgTemplate[0] + (msgTemplate[1] if (hours == 1) else str(hours) + " hours") + msgTemplate[2] + " (" + datetime.datetime.fromtimestamp(closing).strftime('%H:%M') + ")"
     else:
         msg = random.sample(messageCloseSpace, 1)[0];
+    # The existing topics stay NOT retained: other hackspace kit may act on
+    # openbot/open or openbot/hours, and a retained copy would be replayed to it
+    # on every restart/reconnect (and mqtt2slack would re-post openbot/message).
     client.publish("openbot/open", str(open))
-    #client.publish("openbot/open", str(open))
-    client.publish("openbot/message", str(msg))
     client.publish("openbot/hours", str(hours))
     client.publish("openbot/closing", str(closing))
-    #client.publish("openbot/message", str(msg))
+    # One retained snapshot for displays (e.g. the CYD keypad), so they show the
+    # current status straight after a reboot. Nothing else subscribes to it.
+    client.publish("openbot/state", json.dumps({
+        "open": open,
+        "hours": hours,
+        "closing": closing,
+        "source": source,
+        "message": msg,
+    }), retain=True)
+    # Published last: the keypad treats it as "request handled".
+    client.publish("openbot/message", str(msg))
+
+def handleButton():
+    hours = math.floor((lastDial-64) / 128);
+    publishStatus(hours, "knob")
+
+def handleRequest(payload):
+    # Requests from secondary interfaces, e.g. the CYD keypad: payload is whole hours.
+    try:
+        hours = int(payload.strip())
+    except ValueError:
+        print("Ignoring bad request payload: " + repr(payload))
+        return
+    if hours < 0 or hours > max_request_hours:
+        print("Ignoring out-of-range request: " + str(hours))
+        return
+    publishStatus(hours, "keypad")
 
 def toggleLight(state):
     #if (state == "ON"):
@@ -85,6 +115,9 @@ def toggleLight(state):
     #    client.publish("esphome/openbot/prime-test/switch/red_led/state", false)
 
 def on_message(client, userdata, message):
+    if (message.topic == REQUEST_TOPIC):
+        handleRequest(message.payload.decode())
+        return
     if (message.topic == "esphome/openbot/prime-test/binary_sensor/button/state"):
         toggleLight(message.payload.decode())
         if (message.payload.decode() == "ON"):
@@ -100,6 +133,7 @@ def on_connect(client, userdata, flags, rc):
     print("Connected with result code "+str(rc))
     client.subscribe("esphome/openbot/prime-test/binary_sensor/button/state")
     client.subscribe("esphome/openbot/prime-test/sensor/knob_pos/state")
+    client.subscribe(REQUEST_TOPIC)
 
 client.on_connect = on_connect
 client.on_message = on_message
